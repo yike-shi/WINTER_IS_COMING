@@ -7,16 +7,17 @@
 
 import Cocoa
 import SpriteKit
+import AVFoundation
 
 // MARK: - Settings (feel free to tweak)
 
 enum Cfg {
-    static var targetFlakes = 260            // number of flakes falling at the same time
+    static var targetFlakes = 120            // number of flakes falling at the same time
     static let colW: CGFloat = 3             // width of one column of the snow height map (px)
     static let windowPileMax: CGFloat = 16   // max snow height on top of a window
     static let groundPileMax: CGFloat = 34   // max snow height at the bottom of the screen
     static let gravity: CGFloat = 900        // gravity for snow sliding off
-    static let pollInterval = 1.0 / 30.0     // how often window positions are checked (s)
+    static let pollInterval = 1.0 / 15.0     // how often window positions are checked (s)
     static let maxClumps = 900               // max number of falling snow clumps at once
     static let dockPileMax: CGFloat = 18     // max snow height on the Dock
     static let dockPad: CGFloat = 4          // extra width of the Dock pile on each side of the icon area
@@ -25,7 +26,7 @@ enum Cfg {
     static let flakesInFront = true          // some of the smallest flakes fall in front of windows, so they can reach the Dock
     static let inFrontFraction: CGFloat = 0.4 // share of the smallest layer that falls in front (0...1)
     static let ballStartRadius: CGFloat = 3  // a new snowball starts this small
-    static let ballMaxRadius: CGFloat = 28   // and stops growing at this size
+    static let ballGrowthEfficiency: CGFloat = 0.6 // slower, precise size control
     static let maxBalls = 20                 // oldest resting snowballs are removed beyond this
     static let lightSpacing: CGFloat = 22    // distance between fairy light bulbs
     static let lightSpan: CGFloat = 120      // distance between the points where the wire is "hooked"
@@ -36,66 +37,10 @@ enum Cfg {
     static let dockGain: CGFloat = 3.0       // snow landing on the Dock counts this many times more, so it builds up
 }
 
-// MARK: - Find the Dock (needs Accessibility permission)
-
+// Dock tracking is deliberately disabled: no Accessibility permission is requested.
 @MainActor final class DockTracker {
-    private var trusted = false
-    private var warned = false
-    var lastError = ""
-
-    init() {
-        // On first run macOS shows a prompt asking you to grant the permission
-        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        trusted = AXIsProcessTrustedWithOptions(opts)
-    }
-
-    /// Frame of the Dock icon area (global macOS coordinates, origin top-left); nil if unavailable
-    func frame() -> CGRect? {
-        if !trusted {
-            trusted = AXIsProcessTrusted()
-            if !trusted {
-                if !warned {
-                    warned = true
-                    print("❄︎ For snow on the Dock: System Settings → Privacy & Security → Accessibility, enable Terminal (or whichever app you run this from), then restart.")
-                }
-                lastError = "no Accessibility permission"
-                return nil
-            }
-        }
-        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
-            lastError = "Dock process not found"
-            return nil
-        }
-        let axApp = AXUIElementCreateApplication(dock.processIdentifier)
-        AXUIElementSetMessagingTimeout(axApp, 0.25)   // never wait long on a busy Dock (e.g. right after waking up)
-        var childrenRef: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(axApp, kAXChildrenAttribute as CFString, &childrenRef)
-        guard err == .success, let children = childrenRef as? [AXUIElement] else {
-            lastError = "could not read Dock children (AXError \(err.rawValue))"
-            return nil
-        }
-        var roles: [String] = []
-        for child in children {
-            var roleRef: CFTypeRef?
-            AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef)
-            let role = (roleRef as? String) ?? "?"
-            roles.append(role)
-            guard role == kAXListRole else { continue }
-            var posRef: CFTypeRef?
-            var sizeRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(child, kAXPositionAttribute as CFString, &posRef) == .success,
-                  AXUIElementCopyAttributeValue(child, kAXSizeAttribute as CFString, &sizeRef) == .success,
-                  let pv = posRef, let sv = sizeRef,
-                  CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { continue }
-            var pos = CGPoint.zero
-            var sz = CGSize.zero
-            AXValueGetValue(pv as! AXValue, .cgPoint, &pos)
-            AXValueGetValue(sv as! AXValue, .cgSize, &sz)
-            return CGRect(origin: pos, size: sz)
-        }
-        lastError = "no AXList among Dock children (roles: \(roles))"
-        return nil
-    }
+    var lastError = "Dock tracking disabled for privacy"
+    func frame() -> CGRect? { nil }
 }
 
 // Three depth layers: far = small, faint, slow; near = big, bright, fast
@@ -137,7 +82,7 @@ let layers: [Layer] = [
 
 // Snowball body: lit from the top-left, bluish shade at the bottom-right (this part never rotates)
 @MainActor func makeSnowballTexture() -> SKTexture {
-    let s: CGFloat = 128
+    let s: CGFloat = 512
     let img = NSImage(size: NSSize(width: s, height: s), flipped: false) { _ in
         guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
         ctx.addEllipse(in: CGRect(x: 1, y: 1, width: s - 2, height: s - 2))
@@ -160,13 +105,13 @@ let layers: [Layer] = [
 
 // Little grey-blue specks on top of the body; this layer rotates so you can see the ball roll
 @MainActor func makeSpeckTexture() -> SKTexture {
-    let s: CGFloat = 128
+    let s: CGFloat = 512
     let img = NSImage(size: NSSize(width: s, height: s), flipped: false) { _ in
         guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-        ctx.addEllipse(in: CGRect(x: 6, y: 6, width: s - 12, height: s - 12))
+        ctx.addEllipse(in: CGRect(x: 16, y: 16, width: s - 32, height: s - 32))
         ctx.clip()
-        for _ in 0..<30 {
-            let d = rnd(3, 8)
+        for _ in 0..<220 {
+            let d = rnd(3, 10)
             ctx.setFillColor(CGColor(red: 0.66, green: 0.73, blue: 0.87, alpha: rnd(0.25, 0.55)))
             ctx.fillEllipse(in: CGRect(x: rnd(6, s - 14), y: rnd(6, s - 14), width: d, height: d))
         }
@@ -187,6 +132,9 @@ let layers: [Layer] = [
     weak var pile: Pile?         // the surface it rests on (nil while falling, dragged or stacked)
     weak var below: Snowball?    // the ball it is stacked on (snowman), if any
     var falling = false
+    var breaksOnImpact = false
+    var highDropArmed = false
+    var fallPeakY: CGFloat = 0
     var dragging = false
     var vel = CGVector.zero
     var decor: SKNode?           // snowman face / scarf / buttons drawn on this ball
@@ -209,6 +157,7 @@ let layers: [Layer] = [
     }
 
     func drop(vel v: CGVector) {
+        fallPeakY = y
         falling = true
         dragging = false
         pile = nil
@@ -280,6 +229,7 @@ let layers: [Layer] = [
     var total: CGFloat { h.reduce(0, +) }
 
     func col(at x: CGFloat) -> Int? {
+        guard x >= minX, x < minX + width else { return nil }
         let c = Int((x - minX) / Cfg.colW)
         return (c >= 0 && c < count) ? c : nil
     }
@@ -327,7 +277,7 @@ let layers: [Layer] = [
         }
         let p = CGMutablePath()
         p.move(to: CGPoint(x: minX, y: topY))
-        for c in 0..<count { p.addLine(to: CGPoint(x: colX(c), y: topY + h[c])) }
+        for c in 0..<count { p.addLine(to: CGPoint(x: colX(c), y: topY + (occ[c] ? 0 : h[c]))) }
         p.addLine(to: CGPoint(x: minX + width, y: topY))
         p.closeSubpath()
         body.path = p
@@ -478,6 +428,9 @@ final class SnowScene: SKScene {
     var t: CGFloat = 0
     let myPID = getpid()
     let world = SKNode()
+    let depositedSnow = SKNode()
+    var snowfallEnabled = true
+    var depositsVisible = true
     let dockTracker = DockTracker()
     var dockPile: Pile?
     var dockRect: CGRect?
@@ -487,9 +440,19 @@ final class SnowScene: SKScene {
     var lightsOn = UserDefaults.standard.bool(forKey: "fairyLights")   // off by default, remembered between launches
     var balls: [Snowball] = []
     weak var activeBall: Snowball?
-    var lastMouse = NSEvent.mouseLocation
+    var screenFrame = CGRect.zero
+    var lastMouse = CGPoint.zero
+    var localMouse: CGPoint {
+        let m = NSEvent.mouseLocation
+        return CGPoint(x: m.x - screenFrame.minX, y: m.y - screenFrame.minY)
+    }
     var ballTex: SKTexture?
     var dragBall: Snowball?
+    var dragGroup: [Snowball] = []
+    weak var dragHost: SnowScene?
+    var sceneAtGlobalPoint: ((CGPoint) -> SnowScene?)?
+    var dragLastEvent: TimeInterval = 0
+    var missingSince: [Int: CGFloat] = [:]
     var dragTarget = CGPoint.zero
     var dragOffset = CGPoint.zero
     var dragVel = CGVector.zero
@@ -498,12 +461,17 @@ final class SnowScene: SKScene {
 
     override func didMove(to view: SKView) {
         backgroundColor = .clear
+        lastMouse = localMouse
         tex = makeFlakeTexture()
         ballTex = makeSnowballTexture()
         speckTex = makeSpeckTexture()
         addChild(world)
+        world.addChild(depositedSnow)
+        depositedSnow.isHidden = !depositsVisible
         resetGround()
-        for _ in 0..<Cfg.targetFlakes { spawnFlake(y: rnd(0, size.height)) }
+        if snowfallEnabled {
+            for _ in 0..<Cfg.targetFlakes { spawnFlake(y: rnd(0, size.height)) }
+        }
     }
 
     override func didChangeSize(_ oldSize: CGSize) {
@@ -514,7 +482,7 @@ final class SnowScene: SKScene {
     func resetGround() {
         for b in balls where b.pile === ground { b.drop(vel: .zero) }
         ground?.remove()
-        ground = Pile(minX: 0, topY: 0, width: size.width, maxH: Cfg.groundPileMax, parent: world)
+        ground = Pile(minX: 0, topY: 0, width: size.width, maxH: Cfg.groundPileMax, parent: depositedSnow)
     }
 
     func clearAll() {
@@ -525,6 +493,25 @@ final class SnowScene: SKScene {
         ground?.redraw()
         for b in balls { b.node.removeFromParent() }
         balls.removeAll()
+        dragBall = nil
+        dragGroup.removeAll()
+        dragHost = nil
+        activeBall = nil
+    }
+
+    func setSnowfall(_ enabled: Bool) {
+        snowfallEnabled = enabled
+        if !enabled {
+            for i in flakes.indices.reversed() where !flakes[i].isClump { recycle(at: i) }
+        }
+    }
+
+    func setDepositsVisible(_ visible: Bool) {
+        depositsVisible = visible
+        depositedSnow.isHidden = !visible
+        activeBall = nil
+        lastMouse = localMouse
+        if !visible, dragBall == nil { view?.window?.ignoresMouseEvents = true }
     }
 
     // MARK: Flake pool
@@ -545,6 +532,7 @@ final class SnowScene: SKScene {
     }
 
     func spawnFlake(y: CGFloat? = nil) {
+        guard snowfallEnabled else { return }
         let f = obtain()
         let r = CGFloat.random(in: 0...1)
         let li = r < 0.40 ? 0 : (r < 0.68 ? 1 : 2)   // 40% far, 28% middle, 32% near
@@ -566,6 +554,8 @@ final class SnowScene: SKScene {
 
     func spawnClump(at p: CGPoint, vel: CGVector, sourceID: Int) {
         let f = obtain()
+        f.node.removeFromParent()
+        depositedSnow.addChild(f.node)
         f.isClump = true
         f.inFront = false
         f.size = rnd(2.5, 5)
@@ -617,7 +607,15 @@ final class SnowScene: SKScene {
         }
         stepFlakes(dt)
         updateMouseCapture()
-        if let b = dragBall { stepDrag(b, dt) } else { updateRolling() }
+        if dragBall != nil {
+            let global = NSEvent.mouseLocation
+            updateDrag(global: global, now: ProcessInfo.processInfo.systemUptime)
+            if NSEvent.pressedMouseButtons & 1 == 0 {
+                finishDrag(global: global, now: ProcessInfo.processInfo.systemUptime)
+            }
+        } else if !balls.contains(where: { $0.dragging }) {
+            updateRolling()
+        }
         stepBalls(dt)
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
@@ -673,14 +671,15 @@ final class SnowScene: SKScene {
     /// does it catch clicks, so you can grab the ball without clicking the window underneath.
     func updateMouseCapture() {
         guard let w = view?.window else { return }
-        let capture = dragBall != nil || ballAt(NSEvent.mouseLocation) != nil
+        let capture = dragBall != nil || (depositsVisible && ballAt(localMouse) != nil)
         if w.ignoresMouseEvents == capture { w.ignoresMouseEvents = !capture }
     }
 
     /// The visible, resting snowball under a point (top of a stack first)
     func ballAt(_ m: CGPoint) -> Snowball? {
+        guard depositsVisible else { return nil }
         var best: Snowball?
-        for b in balls where !b.falling && !b.node.isHidden {
+        for b in balls where !b.falling && !b.dragging && !b.node.isHidden {
             let dx = m.x - b.x, dy = m.y - b.y
             if dx * dx + dy * dy <= (b.r + 2) * (b.r + 2), best == nil || b.y > best!.y { best = b }
         }
@@ -705,56 +704,112 @@ final class SnowScene: SKScene {
     override func mouseDown(with event: NSEvent) {
         let m = event.location(in: self)
         guard let b = ballAt(m) else { return }
-        // Anything stacked on top of the grabbed ball tumbles off
-        var a = above(b)
-        while let x = a {
-            a = above(x)
-            x.drop(vel: CGVector(dx: rnd(-50, 50), dy: rnd(40, 100)))
+        beginDrag(b, global: CGPoint(x: m.x + screenFrame.minX, y: m.y + screenFrame.minY),
+                  now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func beginDrag(_ b: Snowball, global: CGPoint, now: TimeInterval) {
+        guard dragBall == nil else { return }
+        let root = base(of: b)
+        dragGroup = stack(from: root)
+        dragHost = self
+        root.pile = nil
+        root.below = nil
+        for (i, member) in dragGroup.enumerated() {
+            member.dragging = true
+            member.falling = false
+            member.breaksOnImpact = false
+            member.highDropArmed = false
+            member.node.isHidden = false
+            member.node.zPosition = 8 + CGFloat(i) * 0.3
         }
-        removeDecor(stackOf: b)
-        b.pile = nil
-        b.below = nil
-        b.dragging = true
-        b.node.zPosition = 8                 // in front while dragging
-        dragBall = b
+        dragBall = root
         activeBall = nil
-        dragOffset = CGPoint(x: b.x - m.x, y: b.y - m.y)
-        dragTarget = m
+        dragOffset = CGPoint(x: root.x + screenFrame.minX - global.x,
+                             y: root.y + screenFrame.minY - global.y)
+        dragTarget = global
         dragVel = .zero
+        dragLastEvent = now
     }
 
     override func mouseDragged(with event: NSEvent) {
-        dragTarget = event.location(in: self)
+        updateDrag(global: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func updateDrag(global: CGPoint, now: TimeInterval) {
+        guard let root = dragBall else { return }
+        let distance = hypot(global.x - dragTarget.x, global.y - dragTarget.y)
+        if distance > 0.1 {
+            let dt = max(0.008, now - dragLastEvent)
+            dragVel = CGVector(dx: (global.x - dragTarget.x) / dt, dy: (global.y - dragTarget.y) / dt)
+            dragLastEvent = now
+            dragTarget = global
+        }
+        let old = dragHost ?? self
+        let host = sceneAtGlobalPoint?(global) ?? old
+        if old !== host {
+            let ids = Set(dragGroup.map { ObjectIdentifier($0) })
+            old.balls.removeAll { ids.contains(ObjectIdentifier($0)) }
+            old.activeBall = nil
+            for member in dragGroup {
+                member.node.removeFromParent()
+                host.depositedSnow.addChild(member.node)
+                host.balls.append(member)
+            }
+            host.activeBall = nil
+            dragHost = host
+        }
+        root.x = global.x + dragOffset.x - host.screenFrame.minX
+        root.y = global.y + dragOffset.y - host.screenFrame.minY
+        root.layout()
+        var under = root
+        for member in dragGroup.dropFirst() {
+            member.x = under.x
+            member.y = under.y + under.r + member.r * 0.82
+            member.layout()
+            under = member
+        }
+        host.lastMouse = host.localMouse
     }
 
     override func mouseUp(with event: NSEvent) {
+        finishDrag(global: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func finishDrag(global: CGPoint, now: TimeInterval) {
         guard let b = dragBall else { return }
+        updateDrag(global: global, now: now)
+        let host = dragHost ?? self
+        let group = dragGroup
+        let recent = now - dragLastEvent < 0.15
+        let velocity = dragVel
+        let thrown = recent && hypot(velocity.dx, velocity.dy) > 850
         dragBall = nil
-        b.dragging = false
-        if let target = stackTarget(for: b) {
+        dragGroup = []
+        dragHost = nil
+        host.finishDrop(b, group: group, thrown: thrown, velocity: velocity)
+    }
+
+    func finishDrop(_ b: Snowball, group: [Snowball], thrown: Bool, velocity: CGVector) {
+        for (i, member) in group.enumerated() {
+            member.dragging = false
+            member.node.zPosition = 6.5 + CGFloat(i) * 0.3
+        }
+        if !thrown, group.count == 1, let target = stackTarget(for: b) {
             b.below = target
             b.vel = .zero
             let st = stack(from: base(of: b))
             for (i, x) in st.enumerated() { x.node.zPosition = 6.5 + CGFloat(i) * 0.3 }
             if st.count == 3 { makeSnowman(st) }
         } else {
-            b.node.zPosition = 6.5
-            // Let go: it falls (with a bit of the throw) and lands on whatever is below
-            b.drop(vel: CGVector(dx: max(-600, min(600, dragVel.dx * 0.5)),
-                                 dy: max(-400, min(400, dragVel.dy * 0.5))))
+            b.x = min(max(b.x, b.r), max(b.r, size.width - b.r))
+            b.y = max(b.r, b.y)
+            b.breaksOnImpact = thrown
+            b.highDropArmed = true
+            b.drop(vel: thrown ? CGVector(dx: max(-600, min(600, velocity.dx * 0.5)),
+                                          dy: max(-400, min(400, velocity.dy * 0.5))) : .zero)
         }
-    }
-
-    func stepDrag(_ b: Snowball, _ dt: CGFloat) {
-        let target = CGPoint(x: dragTarget.x + dragOffset.x, y: dragTarget.y + dragOffset.y)
-        if dt > 0 {
-            let v = CGVector(dx: (target.x - b.x) / dt, dy: (target.y - b.y) / dt)
-            dragVel = CGVector(dx: dragVel.dx * 0.7 + v.dx * 0.3, dy: dragVel.dy * 0.7 + v.dy * 0.3)
-        }
-        b.specks.zRotation -= (target.x - b.x) / b.r
-        b.x = target.x
-        b.y = target.y
-        lastMouse = NSEvent.mouseLocation
+        activeBall = nil
     }
 
     /// A ball dropped just above another ball (that isn't already a full snowman) gets stacked on it
@@ -764,7 +819,9 @@ final class SnowScene: SKScene {
         for c in balls where c !== b && !c.falling && !c.dragging && !c.node.isHidden {
             guard above(c) == nil, stack(from: base(of: c)).count < 3 else { continue }
             let dx = abs(b.x - c.x), dy = b.y - c.y
-            guard dx < c.r * 0.9 + b.r * 0.3, dy > 0, dy < c.r + b.r + 30 else { continue }
+            let contact = c.r + b.r * 0.82
+            let tolerance = max(24, min(65, b.r * 0.25))
+            guard dx < c.r * 0.9 + b.r * 0.3, dy > 0, abs(dy - contact) <= tolerance else { continue }
             if dx < bestDist { best = c; bestDist = dx }
         }
         return best
@@ -878,11 +935,12 @@ final class SnowScene: SKScene {
     }
 
     func updateRolling() {
-        let m = NSEvent.mouseLocation     // same coordinates as the scene (origin bottom-left of main screen)
+        guard depositsVisible else { activeBall = nil; lastMouse = localMouse; return }
+        let m = localMouse
         let dx = m.x - lastMouse.x
         lastMouse = m
-        guard let p = surfaceUnderMouse(m) else { activeBall = nil; return }
-        guard abs(dx) > 0.2 else { return }
+        guard CGRect(origin: .zero, size: size).contains(m), let p = surfaceUnderMouse(m) else { activeBall = nil; return }
+        guard NSEvent.pressedMouseButtons & 1 == 0, abs(dx) > 0.2 else { return }
 
         // Keep rolling the current ball, pick up a resting one under the mouse, or start a new one
         if let b = activeBall, b.pile === p, above(b) == nil, abs(b.x - (m.x - dx)) < b.r + 25 {   // ball was at the previous mouse x
@@ -890,13 +948,13 @@ final class SnowScene: SKScene {
         } else if let b = balls.first(where: { !$0.falling && $0.pile === p && abs($0.x - m.x) < $0.r + 10 }) {
             guard above(b) == nil else { activeBall = nil; return }   // don't roll the bottom of a snowman
             activeBall = b
-        } else if let c = p.col(at: m.x), p.h[c] > 1.5 {
+        } else if balls.count < 100, let c = p.col(at: m.x), p.h[c] > 1.5 {
             let b = Snowball(body: ballTex!, specks: speckTex!)
             b.x = m.x
             b.pile = p
             b.y = p.topY + b.r - 1.5
             b.layout()
-            world.addChild(b.node)
+            depositedSnow.addChild(b.node)
             balls.append(b)
             activeBall = b
             trimBalls()
@@ -907,8 +965,7 @@ final class SnowScene: SKScene {
         guard let b = activeBall else { return }
 
         // Move the ball to the mouse, staying on the surface
-        let lo = p.minX + b.r, hi = p.minX + p.width - b.r
-        let newX = lo < hi ? min(max(m.x, lo), hi) : b.x
+        let newX = supportedX(m.x, radius: b.r, on: p)
         let moved = newX - b.x
         guard abs(moved) > 0.01 else { return }
         let oldX = b.x
@@ -916,29 +973,47 @@ final class SnowScene: SKScene {
         push(from: b, oldX: oldX, dir: moved > 0 ? 1 : -1, on: p)
     }
 
-    /// Roll a ball to newX: it picks up snow from the columns it passes over and grows
+    // A ball may grow until its diameter nearly fills the display. Narrow ledges
+    // support its center rather than requiring its entire diameter to fit.
+    var maxBallRadius: CGFloat { max(Cfg.ballStartRadius, min(size.width, size.height) * 0.48) }
+
+    func supportedX(_ x: CGFloat, radius: CGFloat, on p: Pile) -> CGFloat {
+        let margin = min(radius, p.width * 0.24)
+        let lo = max(p.minX + margin, min(radius, size.width / 2))
+        let hi = min(p.minX + p.width - margin, max(size.width - radius, size.width / 2))
+        if lo <= hi { return min(max(x, lo), hi) }
+        return min(max(x, p.minX + margin), p.minX + p.width - margin)
+    }
+
+    /// Grow from actual snow collected; repeated rolling over a bare surface adds no size.
     func roll(_ b: Snowball, on p: Pile, to newX: CGFloat) {
-        let moved = newX - b.x
+        let destination = supportedX(newX, radius: b.r, on: p)
+        let moved = destination - b.x
         guard abs(moved) > 0.01 else { return }
-        if b.r < Cfg.ballMaxRadius {
+        let cap = maxBallRadius
+        if b.r < cap {
+            let from = min(b.x, destination) - b.r * 0.85
+            let to = max(b.x, destination) + b.r * 0.85
+            let frac = min(0.85, 0.95 * abs(moved) / max(6, b.r))
+            let efficiency = Cfg.ballGrowthEfficiency
+            let remaining = CGFloat.pi * (cap * cap - b.r * b.r) / (Cfg.colW * efficiency)
             var collected: CGFloat = 0
-            let from = min(b.x, newX) - b.r * 0.8
-            let to = max(b.x, newX) + b.r * 0.8
-            let frac = min(0.6, 0.6 * abs(moved) / (1.6 * b.r))
-            if let c0 = p.col(at: max(from, p.minX)), let c1 = p.col(at: min(to, p.minX + p.width - 0.1)), c0 <= c1 {
+            if let c0 = p.col(at: max(from, p.minX)), let c1 = p.col(at: min(to, p.minX + p.width - 0.01)), c0 <= c1 {
                 for c in c0...c1 where !p.occ[c] {
-                    let take = p.h[c] * frac
+                    let take = min(p.h[c] * frac, max(0, remaining - collected))
                     p.h[c] -= take
                     collected += take
+                    if collected >= remaining { break }
                 }
-                p.dirty = true
+                if collected > 0 { p.dirty = true }
             }
-            // Ball area grows by the snow area it picked up
-            let area = CGFloat.pi * b.r * b.r + collected * Cfg.colW * 0.8
-            b.r = min(Cfg.ballMaxRadius, (area / .pi).squareRoot())
+            let area = CGFloat.pi * b.r * b.r + collected * Cfg.colW * efficiency
+            b.r = min(cap, (area / .pi).squareRoot())
         }
-        b.x = newX
-        b.specks.zRotation -= moved / b.r     // roll
+        b.x = supportedX(destination, radius: b.r, on: p)
+        b.y = p.topY + b.r - 1.5
+        b.specks.zRotation -= moved / b.r
+        b.layout()
     }
 
     /// The moving ball pushes any ball it touches in front of it; that ball can push the next one, and so on.
@@ -953,7 +1028,8 @@ final class SnowScene: SKScene {
         for o in ahead {
             let need = pusher.x + dir * (pusher.r + o.r)     // where o must be to just touch the pusher
             guard (need - o.x) * dir > 0 else { break }       // not touching: the chain stops here
-            let lo = p.minX + o.r, hi = p.minX + p.width - o.r
+            let margin = min(o.r, p.width * 0.24)
+            let lo = p.minX + margin, hi = p.minX + p.width - margin
             if need < lo || need > hi {
                 o.x = need
                 o.drop(vel: CGVector(dx: dir * 140, dy: 40))  // pushed off the edge
@@ -964,78 +1040,100 @@ final class SnowScene: SKScene {
         }
     }
 
-    func trimBalls() {
-        while balls.count > Cfg.maxBalls,
-              let i = balls.firstIndex(where: { !$0.falling && !$0.dragging && $0.decor == nil && $0 !== activeBall }) {
-            balls[i].node.removeFromParent()
-            balls.remove(at: i)
+    func trimBalls() { /* Keep existing balls until an explicit throw or Clear Snow. */ }
+
+    static let breakDropHeight: CGFloat = 120
+    func shouldShatter(_ b: Snowball, surfaceY: CGFloat) -> Bool {
+        b.breaksOnImpact || (b.highDropArmed &&
+            (b.fallPeakY - b.r - surfaceY >= Self.breakDropHeight || -b.vel.dy >= 470))
+    }
+
+    func shatter(_ root: Snowball, on p: Pile?) {
+        let group = stack(from: root)
+        let ids = Set(group.map { ObjectIdentifier($0) })
+        // All pieces disappear together; retain their last physical positions for the powder.
+        for member in group {
+            member.vel = root.vel
+            if let p { splat(member, on: p) }
+            else { poof(member) }
+            member.node.removeFromParent()
+            member.below = nil
+            member.pile = nil
+            if activeBall === member { activeBall = nil }
         }
+        balls.removeAll { ids.contains(ObjectIdentifier($0)) }
     }
 
     func stepBalls(_ dt: CGFloat) {
-        var i = balls.count - 1
-        while i >= 0 {
-            let b = balls[i]
-            var gone = false
+        // Integrate roots first, then update whole stacks in bottom-to-top order.
+        for b in balls.filter({ $0.below == nil && !$0.dragging }) {
             if b.falling {
-                if b.decor != nil { b.decor?.removeFromParent(); b.decor = nil }
-                b.node.zPosition = 6.5
                 let prevBottom = b.y - b.r
                 b.vel.dy -= Cfg.gravity * dt
                 b.x += b.vel.dx * dt
                 b.y += b.vel.dy * dt
+                b.fallPeakY = max(b.fallPeakY, b.y)
                 b.specks.zRotation -= b.vel.dx * dt / b.r
                 if b.vel.dy < 0, let p = landingSurface(x: b.x, from: prevBottom, to: b.y - b.r) {
-                    splat(b, on: p)                  // falling snowballs burst into a heap of snow
-                    gone = true
+                    let surfaceY = p.col(at: b.x).map { p.surface($0) } ?? p.topY
+                    b.y = surfaceY + b.r
+                    if shouldShatter(b, surfaceY: surfaceY) {
+                        var under = b
+                        for member in stack(from: b).dropFirst() {
+                            member.x = under.x
+                            member.y = under.y + under.r + member.r * 0.82
+                            under = member
+                        }
+                        shatter(b, on: p)
+                        continue
+                    }
+                    land(b, on: p)
                 } else if b.y < -b.r * 2 || b.x < -100 || b.x > size.width + 100 {
-                    gone = true
-                }
-            } else if b.dragging {
-                // position is set by stepDrag
-            } else if let under = b.below {
-                if under.falling || under.dragging {
-                    b.drop(vel: CGVector(dx: under.vel.dx + rnd(-40, 40), dy: max(under.vel.dy, 0) + rnd(30, 80)))
-                } else {
-                    b.x = under.x
-                    b.y = under.y + under.r + b.r * 0.82   // sits slightly sunk into the ball below
-                    b.node.isHidden = under.node.isHidden
+                    if b.breaksOnImpact || (b.highDropArmed && b.fallPeakY - b.y >= Self.breakDropHeight) {
+                        shatter(b, on: nil)
+                        continue
+                    } else if let g = ground {
+                        b.x = min(max(b.x, b.r), max(b.r, size.width - b.r))
+                        land(b, on: g)
+                    }
                 }
             } else if let p = b.pile {
                 if let c = p.col(at: b.x) {
-                    b.node.isHidden = p.occ[c]     // hidden behind a window in front
-                } else {
-                    b.node.isHidden = true
-                }
-                b.y = p.topY + b.r - 1.5           // sits slightly sunk into the snow
+                    b.node.isHidden = p.body.isHidden || p.occ[c]
+                } else { b.node.isHidden = true }
+                b.y = p.topY + b.r - 1.5
             } else {
-                b.drop(vel: .zero)                 // lost its support (e.g. the ball below was removed)
+                b.drop(vel: .zero)
             }
-            if gone {
-                b.node.removeFromParent()
-                balls.remove(at: i)
-            } else {
-                b.layout()
+            b.layout()
+            var under = b
+            for member in stack(from: b).dropFirst() {
+                member.x = under.x
+                member.y = under.y + under.r + member.r * 0.82
+                member.node.isHidden = under.node.isHidden
+                member.layout()
+                under = member
             }
-            i -= 1
         }
     }
 
-    /// First surface a falling ball hits between two heights: the Dock, then window tops (front to back),
-    /// then the bottom of the screen. Returns nil if it hits nothing this frame.
+    /// Highest visible surface actually crossed during the current falling step.
     func landingSurface(x: CGFloat, from top: CGFloat, to bottom: CGFloat) -> Pile? {
-        func crosses(_ p: Pile) -> Bool {
-            guard let c = p.col(at: x), !p.occ[c] else { return false }
-            let s = p.surface(c)
-            return top >= s && bottom < s
+        var hit: Pile?
+        var height = -CGFloat.greatestFiniteMagnitude
+        func consider(_ p: Pile, ground: Bool = false) {
+            guard let c = p.col(at: x), ground || !p.occ[c] else { return }
+            let y = p.surface(c)
+            guard (top >= y - 2 || ground), bottom <= y, y > height else { return }
+            height = y
+            hit = p
         }
-        if let d = dockPile, crosses(d) { return d }
+        if let d = dockPile { consider(d) }
         for item in order {
-            if let p = piles[item.id], crosses(p) { return p }
+            if let p = piles[item.id] { consider(p) }
         }
-        // The ground catches everything that reaches the bottom, even where a window covers it
-        if let g = ground, let c = g.col(at: x), bottom < g.surface(c) { return g }
-        return nil
+        if let g = ground { consider(g, ground: true) }
+        return hit
     }
 
     /// A falling ball bursts where it lands: its snow becomes a mound on that surface, plus a puff of powder
@@ -1053,7 +1151,8 @@ final class SnowScene: SKScene {
             }
             p.dirty = true
         }
-        for _ in 0..<min(14, Int(b.r * 0.6) + 2) {
+        let budget = max(0, Cfg.maxClumps - flakes.count + Cfg.targetFlakes)
+        for _ in 0..<min(budget, min(100, Int(b.r * 1.2) + 8)) {
             spawnClump(at: CGPoint(x: b.x + rnd(-b.r, b.r), y: b.y - b.r * 0.5 + rnd(0, b.r * 0.5)),
                        vel: CGVector(dx: b.vel.dx * 0.2 + rnd(-90, 90), dy: rnd(60, 180)),
                        sourceID: -3)
@@ -1063,16 +1162,17 @@ final class SnowScene: SKScene {
     /// A falling ball comes to rest on a surface and can be rolled again from there (currently unused)
     func land(_ b: Snowball, on p: Pile) {
         b.falling = false
+        b.breaksOnImpact = false
+        b.highDropArmed = false
         b.vel = .zero
         b.pile = p
-        let lo = p.minX + b.r, hi = p.minX + p.width - b.r
-        if lo < hi { b.x = min(max(b.x, lo), hi) }
+        b.x = supportedX(b.x, radius: b.r, on: p)
         b.y = p.topY + b.r - 1.5
     }
 
     /// A falling snowball bursts into loose snow when it hits the ground
     func poof(_ b: Snowball) {
-        let n = min(40, Int(b.r * 1.6))
+        let n = min(max(0, Cfg.maxClumps - flakes.count + Cfg.targetFlakes), min(100, Int(b.r * 1.6)))
         for _ in 0..<n {
             spawnClump(at: CGPoint(x: b.x + rnd(-b.r, b.r), y: b.y + rnd(-b.r * 0.5, b.r * 0.5)),
                        vel: CGVector(dx: b.vel.dx * 0.3 + rnd(-90, 90), dy: rnd(40, 170)),
@@ -1082,7 +1182,7 @@ final class SnowScene: SKScene {
 
     // Read all window frames (macOS origin is top-left, SpriteKit is bottom-left, so flip y)
     func pollWindows(dt: CGFloat) {
-        let H = size.height
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? size.height
         var newOrder: [(id: Int, rect: CGRect)] = []
         if let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for w in info {
@@ -1093,38 +1193,62 @@ final class SnowScene: SKScene {
                       let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
                 let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
                 if alpha < 0.05 || b.width < 80 || b.height < 40 { continue }
+                let global = CGRect(x: b.minX, y: primaryTop - b.maxY, width: b.width, height: b.height)
+                guard global.intersects(screenFrame) else { continue }
+                let left = max(global.minX, screenFrame.minX)
+                let right = min(global.maxX, screenFrame.maxX)
+                guard right > left else { continue }
                 newOrder.append((id: numN.intValue,
-                                 rect: CGRect(x: b.minX, y: H - b.maxY, width: b.width, height: b.height)))
+                                 rect: CGRect(x: left - screenFrame.minX, y: global.minY - screenFrame.minY,
+                                              width: right - left, height: global.height)))
             }
         }
 
-        // Closed / minimized windows: their snow just falls
+        // Keep transiently absent windows (Mission Control / Spaces) intact.
         let alive = Set(newOrder.map { $0.id })
         for (id, pile) in piles where !alive.contains(id) {
-            release(pile, vel: .zero, id: id)
-            pile.remove()
-            piles[id] = nil
-            lastRect[id] = nil
+            if missingSince[id] == nil { missingSince[id] = t }
+            pile.body.isHidden = true
+            pile.shade.isHidden = true
+            for b in balls where b.pile === pile { b.node.isHidden = true }
+            // Bound memory; retire only after a long absence, without a snow avalanche.
+            if t - (missingSince[id] ?? t) > 600 && !balls.contains(where: { $0.pile === pile }) {
+                pile.remove()
+                piles[id] = nil
+                lastRect[id] = nil
+                missingSince[id] = nil
+            }
         }
 
         for item in newOrder {
             let id = item.id, r = item.rect
+            missingSince[id] = nil
             if let pile = piles[id], let old = lastRect[id] {
+                let dx = r.minX - old.minX
                 if abs(old.width - r.width) > 0.5 {
-                    // Width changed: drop the snow and start a new pile
-                    release(pile, vel: .zero, id: id)
+                    let replacement = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, parent: depositedSnow)
+                    for c in 0..<replacement.count {
+                        let previous = min(pile.count - 1, Int(Double(c) * Double(pile.count) / Double(replacement.count)))
+                        replacement.h[c] = min(replacement.caps[c], pile.h[previous])
+                    }
+                    replacement.dirty = true
+                    for b in balls where b.pile === pile {
+                        b.x = r.minX + (b.x - old.minX) * r.width / max(1, old.width)
+                        b.pile = replacement
+                    }
                     pile.remove()
-                    piles[id] = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, parent: world)
-                } else if abs(old.minX - r.minX) > 0.3 || abs(old.maxY - r.maxY) > 0.3 {
-                    // Window dragged: fling the snow off
-                    let v = CGVector(dx: (r.minX - old.minX) / dt, dy: (r.maxY - old.maxY) / dt)
+                    piles[id] = replacement
+                } else if abs(dx) > 0.3 || abs(old.maxY - r.maxY) > 0.3 {
                     pile.minX = r.minX
                     pile.topY = r.maxY
-                    release(pile, vel: v, id: id)
+                    pile.dirty = true
+                    for b in balls where b.pile === pile { b.x += dx }
                 }
             } else {
-                piles[id] = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, parent: world)
+                piles[id] = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, parent: depositedSnow)
             }
+            piles[id]?.body.isHidden = false
+            piles[id]?.shade.isHidden = false
             lastRect[id] = r
         }
         order = newOrder
@@ -1185,7 +1309,7 @@ final class SnowScene: SKScene {
         dockRect = r
         if let r = r {
             dockPile = Pile(minX: r.minX, topY: r.maxY + Cfg.dockTopOffset, width: r.width,
-                            maxH: Cfg.dockPileMax, parent: world)
+                            maxH: Cfg.dockPileMax, parent: depositedSnow)
         }
     }
 
@@ -1201,7 +1325,7 @@ final class SnowScene: SKScene {
                 }
                 if o != p.occ[c] {
                     p.occ[c] = o
-                    if o { p.h[c] = 0 }
+
                     p.dirty = true
                 }
             }
@@ -1213,7 +1337,7 @@ final class SnowScene: SKScene {
                 for item in order where item.rect.contains(pt) { o = true; break }
                 if o != g.occ[c] {
                     g.occ[c] = o
-                    if o { g.h[c] = 0 }
+
                     g.dirty = true
                 }
             }
@@ -1290,7 +1414,7 @@ final class SnowScene: SKScene {
         }
 
         // Top up flakes (max 6 per frame so they don't appear in a row)
-        let deficit = min(6, Cfg.targetFlakes - normal)
+        let deficit = snowfallEnabled ? min(6, Cfg.targetFlakes - normal) : 0
         if deficit > 0 { for _ in 0..<deficit { spawnFlake() } }
     }
 }
@@ -1307,41 +1431,173 @@ final class OverlayWindow: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: OverlayWindow!
-    var scene: SnowScene!
+final class HolidayMusic: NSObject, AVAudioPlayerDelegate {
+    private var player: AVAudioPlayer?
+    private(set) var tracks: [URL] = []
+    let musicFolder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Music/WinterIsComing", isDirectory: true)
+    private let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "caf", "flac", "mp4"]
+    private(set) var index = 0
+    private(set) var enabled = false
+    private(set) var volume: Float = 0.30
+    var changed: (() -> Void)?
+    var playing: Bool { player?.isPlaying ?? false }
+    var title: String { tracks.indices.contains(index) ? tracks[index].deletingPathExtension().lastPathComponent : "No music" }
+
+    override init() {
+        super.init()
+        if let v = UserDefaults.standard.object(forKey: "musicVolume") as? NSNumber {
+            volume = min(1, max(0, v.floatValue))
+        }
+        try? FileManager.default.createDirectory(at: musicFolder, withIntermediateDirectories: true)
+        reloadTracks()
+    }
+    func reloadTracks() {
+        let old = tracks.indices.contains(index) ? tracks[index] : nil
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: musicFolder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])) ?? []
+        let custom = files.filter { url in
+            guard audioExtensions.contains(url.pathExtension.lowercased()),
+                  let values = try? url.resourceValues(forKeys: keys) else { return false }
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        let updated = custom
+        guard updated != tracks else { return }
+        tracks = updated
+        if let old, let current = tracks.firstIndex(of: old) {
+            index = current
+        } else {
+            let wasEnabled = enabled
+            player?.stop()
+            player = nil
+            index = 0
+            if wasEnabled { play(); return }
+        }
+        changed?()
+    }
+    func selectURL(_ url: URL) {
+        reloadTracks()
+        if let i = tracks.firstIndex(where: { $0.standardizedFileURL.resolvingSymlinksInPath() == url.standardizedFileURL.resolvingSymlinksInPath() }) { select(i) }
+    }
+    func toggle() {
+        if enabled { stop() }
+        else { reloadTracks(); enabled = true; play() }
+    }
+    func play() {
+        guard tracks.indices.contains(index) else { enabled = false; changed?(); return }
+        do {
+            if player == nil {
+                player = try AVAudioPlayer(contentsOf: tracks[index])
+                player?.delegate = self
+            }
+            player?.volume = volume
+            enabled = player?.play() ?? false
+        } catch { enabled = false; player = nil }
+        changed?()
+    }
+    func stop() {
+        enabled = false
+        player?.pause()
+        changed?()
+    }
+    func select(_ i: Int) {
+        guard tracks.indices.contains(i) else { return }
+        player?.stop()
+        player = nil
+        index = i
+        enabled = true
+        play()
+    }
+    func next(_ delta: Int) {
+        reloadTracks()
+        guard !tracks.isEmpty else { return }
+        select((index + delta + tracks.count) % tracks.count)
+    }
+    func setVolume(_ value: Float) {
+        volume = min(1, max(0, value))
+        player?.volume = volume
+        UserDefaults.standard.set(volume, forKey: "musicVolume")
+    }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.enabled, self.player === player else { return }
+            if flag { self.next(1) } else { self.stop() }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    struct DisplayOverlay {
+        let window: OverlayWindow
+        let view: OverlaySKView
+        let scene: SnowScene
+    }
+    var overlays: [CGDirectDisplayID: DisplayOverlay] = [:]
+    var displaysSleeping = false
+    var lightsEnabled = UserDefaults.standard.bool(forKey: "fairyLights")
+    let music = HolidayMusic()
+    var musicToggle: NSMenuItem!
+    var musicTrack: NSMenuItem!
+    var musicItems: [NSMenuItem] = []
+    var musicMenu: NSMenu?
+    var displayedTracks: [URL] = []
+    var resumeMusicAfterSleep = false
     var statusItem: NSStatusItem!
     var pauseItem: NSMenuItem!
+    var depositsItem: NSMenuItem!
     var lightsItem: NSMenuItem!
     var amountItems: [NSMenuItem] = []
-    var userPaused = false          // paused from the menu (SpriteKit's own isPaused also changes on sleep, so we can't rely on it)
+    var snowfallEnabled = UserDefaults.standard.object(forKey: "snowfallEnabled") as? Bool ?? true
+    var depositsVisible = UserDefaults.standard.object(forKey: "depositsVisible") as? Bool ?? true
     var sessionActive = true        // false while the screen is locked or another user is logged in
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        guard let screen = NSScreen.screens.first else { return }
-        // A non-activating panel can take a click (to grab a snowball) without stealing focus from your apps
-        window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
-                               backing: .buffered, defer: false)
+    func makeOverlay(for screen: NSScreen) -> DisplayOverlay {
+        let window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
         window.becomesKeyOnlyIfNeeded = true
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
-        window.ignoresMouseEvents = true          // clicks pass straight through
-        window.level = .floating                  // above normal windows, below the Dock and menu bar
+        window.ignoresMouseEvents = true
+        window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-
         let view = OverlaySKView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        view.autoresizingMask = [.width, .height]
         view.allowsTransparency = true
-        view.preferredFramesPerSecond = 60
+        view.preferredFramesPerSecond = 30
         view.ignoresSiblingOrder = true
-        scene = SnowScene(size: screen.frame.size)
+        let scene = SnowScene(size: screen.frame.size)
+        scene.screenFrame = screen.frame
+        scene.sceneAtGlobalPoint = { [weak self] point in
+            self?.overlays.values.first(where: { $0.scene.screenFrame.contains(point) })?.scene
+        }
+        scene.lightsOn = lightsEnabled
+        scene.snowfallEnabled = snowfallEnabled
+        scene.depositsVisible = depositsVisible
         scene.scaleMode = .resizeFill
         view.presentScene(scene)
         window.contentView = view
         window.setFrame(screen.frame, display: true)
-        window.orderFrontRegardless()
+        let overlay = DisplayOverlay(window: window, view: view, scene: scene)
+        applyRendering(to: overlay)
+        return overlay
+    }
 
+    func applyRendering(to overlay: DisplayOverlay) {
+        let active = sessionActive && !displaysSleeping
+        overlay.scene.lastT = 0
+        overlay.scene.isPaused = !active
+        overlay.view.isPaused = !active
+        if active { overlay.window.orderFrontRegardless() }
+        else {
+            overlay.window.ignoresMouseEvents = true
+            overlay.window.orderOut(nil)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        screensChanged()
         setupMenu()
         // Show the how-to-play tips once, the very first time the app opens
         if !UserDefaults.standard.bool(forKey: "seenGuide") {
@@ -1368,41 +1624,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkRendering() }
     }
 
-    var skView: SKView? { window.contentView as? SKView }
-
     @objc func suspendRendering() {
-        skView?.isPaused = true
+        displaysSleeping = true
+        if music.enabled { resumeMusicAfterSleep = true; music.stop() }
+        for overlay in overlays.values { applyRendering(to: overlay) }
     }
 
     @objc func sessionResigned() {
         sessionActive = false
-        suspendRendering()
+        if music.enabled { resumeMusicAfterSleep = true; music.stop() }
+        for overlay in overlays.values { applyRendering(to: overlay) }
     }
 
     @objc func sessionBecameActive() {
         sessionActive = true
-        wakeUp()
+        if !displaysSleeping && resumeMusicAfterSleep { resumeMusicAfterSleep = false; music.play() }
+        resumeRendering()
     }
 
-    /// Back from sleep or the lock screen: resume now, and once more a moment later,
-    /// because the displays are sometimes still being set up when the first notification arrives
     @objc func wakeUp() {
+        displaysSleeping = false
+        if sessionActive && resumeMusicAfterSleep { resumeMusicAfterSleep = false; music.play() }
         resumeRendering()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.resumeRendering() }
     }
 
     func resumeRendering() {
-        // Stay paused if the user paused snow from the menu, or while the screen is locked
-        guard !userPaused, sessionActive, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
-        screensChanged()                      // the screen may have changed while asleep (e.g. a monitor unplugged)
-        scene.lastT = 0                       // don't count the time asleep as one huge frame
-        scene.isPaused = false                // SpriteKit pauses the scene too when the view is paused
-        skView?.isPaused = false
-        window.orderFrontRegardless()
+        guard sessionActive, !displaysSleeping, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        screensChanged()
+        for overlay in overlays.values { applyRendering(to: overlay) }
     }
 
     func checkRendering() {
-        guard let v = skView, v.isPaused || scene.isPaused else { return }
+        guard overlays.values.contains(where: { $0.view.isPaused || $0.scene.isPaused }) else { return }
         resumeRendering()
     }
 
@@ -1411,9 +1665,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.title = "❄︎"
         let menu = NSMenu()
 
-        pauseItem = NSMenuItem(title: "Pause Snow", action: #selector(togglePause), keyEquivalent: "p")
+        pauseItem = NSMenuItem(title: "Falling Snow", action: #selector(togglePause), keyEquivalent: "p")
         pauseItem.target = self
+        pauseItem.state = snowfallEnabled ? .on : .off
         menu.addItem(pauseItem)
+
+        depositsItem = NSMenuItem(title: "Accumulated Snow & Snowballs", action: #selector(toggleDeposits), keyEquivalent: "b")
+        depositsItem.target = self
+        depositsItem.state = depositsVisible ? .on : .off
+        menu.addItem(depositsItem)
 
         let amount = NSMenuItem(title: "Snow Amount", action: nil, keyEquivalent: "")
         let sub = NSMenu()
@@ -1430,10 +1690,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         lightsItem = NSMenuItem(title: "Fairy Lights ✨", action: #selector(toggleLights), keyEquivalent: "l")
         lightsItem.target = self
-        lightsItem.state = scene.lightsOn ? .on : .off
+        lightsItem.state = lightsEnabled ? .on : .off
         menu.addItem(lightsItem)
 
-        let clear = NSMenuItem(title: "Clear Snow", action: #selector(clearSnow), keyEquivalent: "c")
+        setupMusicMenu(menu)
+
+        let clear = NSMenuItem(title: "Clear Accumulated Snow", action: #selector(clearSnow), keyEquivalent: "c")
         clear.target = self
         menu.addItem(clear)
 
@@ -1446,17 +1708,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
-    @objc func togglePause() {
-        userPaused.toggle()
-        if userPaused {
-            scene.isPaused = true
-            skView?.isPaused = true
-            window.orderOut(nil)
-            pauseItem.title = "Resume Snow"
-        } else {
-            pauseItem.title = "Pause Snow"
-            resumeRendering()
+    func setupMusicMenu(_ parent: NSMenu) {
+        let item = NSMenuItem(title: "Holiday Music ♫", action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        musicTrack = NSMenuItem(title: music.title, action: nil, keyEquivalent: "")
+        musicTrack.isEnabled = false
+        menu.addItem(musicTrack)
+        musicToggle = NSMenuItem(title: "Play Music", action: #selector(toggleMusic), keyEquivalent: "")
+        musicToggle.target = self
+        menu.addItem(musicToggle)
+        for (title, action) in [("Previous Track", #selector(previousMusic)), ("Next Track", #selector(nextMusic))] {
+            let m = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            m.target = self
+            menu.addItem(m)
         }
+        menu.addItem(.separator())
+        let volumeItem = NSMenuItem(title: "Volume", action: nil, keyEquivalent: "")
+        let panel = NSView(frame: CGRect(x: 0, y: 0, width: 220, height: 42))
+        let label = NSTextField(labelWithString: "Volume")
+        label.frame = CGRect(x: 12, y: 23, width: 196, height: 15)
+        label.font = .systemFont(ofSize: 11)
+        panel.addSubview(label)
+        let slider = NSSlider(value: Double(music.volume), minValue: 0, maxValue: 1, target: self, action: #selector(changeMusicVolume(_:)))
+        slider.frame = CGRect(x: 12, y: 2, width: 196, height: 22)
+        slider.isContinuous = true
+        panel.addSubview(slider)
+        volumeItem.view = panel
+        menu.addItem(volumeItem)
+        menu.addItem(.separator())
+        let folder = NSMenuItem(title: "Open Music Folder…", action: #selector(openMusicFolder), keyEquivalent: "")
+        folder.target = self
+        menu.addItem(folder)
+        let reload = NSMenuItem(title: "Refresh Playlist", action: #selector(reloadMusic), keyEquivalent: "")
+        reload.target = self
+        menu.addItem(reload)
+        menu.addItem(.separator())
+        musicMenu = menu
+        menu.delegate = self
+        item.submenu = menu
+        parent.addItem(item)
+        music.changed = { [weak self] in self?.refreshMusicMenu() }
+        refreshMusicMenu()
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.music.reloadTracks() }
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === musicMenu else { return }
+        music.reloadTracks()
+        refreshMusicMenu()
+    }
+    func refreshMusicMenu() {
+        musicToggle.title = music.enabled ? "Pause Music" : "Play Music"
+        musicTrack.title = (music.playing ? "♫ " : "") + music.title
+        if let menu = musicMenu, displayedTracks != music.tracks {
+            for m in musicItems { menu.removeItem(m) }
+            musicItems.removeAll()
+            displayedTracks = music.tracks
+            for (i, url) in displayedTracks.enumerated() {
+                let m = NSMenuItem(title: url.deletingPathExtension().lastPathComponent, action: #selector(selectMusic(_:)), keyEquivalent: "")
+                m.target = self
+                m.tag = i
+                m.representedObject = url
+                menu.addItem(m)
+                musicItems.append(m)
+            }
+        }
+        for m in musicItems { m.state = m.tag == music.index ? .on : .off }
+    }
+    @objc func openMusicFolder() {
+        try? FileManager.default.createDirectory(at: music.musicFolder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(music.musicFolder)
+    }
+    @objc func reloadMusic() { music.reloadTracks(); refreshMusicMenu() }
+    @objc func toggleMusic() { resumeMusicAfterSleep = false; music.toggle() }
+    @objc func previousMusic() { music.next(-1) }
+    @objc func nextMusic() { music.next(1) }
+    @objc func selectMusic(_ sender: NSMenuItem) {
+        if let url = sender.representedObject as? URL { music.selectURL(url) }
+    }
+    @objc func changeMusicVolume(_ sender: NSSlider) { music.setVolume(Float(sender.doubleValue)) }
+
+    @objc func togglePause() {
+        snowfallEnabled.toggle()
+        UserDefaults.standard.set(snowfallEnabled, forKey: "snowfallEnabled")
+        for overlay in overlays.values { overlay.scene.setSnowfall(snowfallEnabled) }
+        pauseItem.state = snowfallEnabled ? .on : .off
+    }
+
+    @objc func toggleDeposits() {
+        depositsVisible.toggle()
+        UserDefaults.standard.set(depositsVisible, forKey: "depositsVisible")
+        for overlay in overlays.values { overlay.scene.setDepositsVisible(depositsVisible) }
+        depositsItem.state = depositsVisible ? .on : .off
     }
 
     @objc func setAmount(_ sender: NSMenuItem) {
@@ -1464,7 +1806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for it in amountItems { it.state = (it === sender) ? .on : .off }
     }
 
-    @objc func clearSnow() { scene.clearAll() }
+    @objc func clearSnow() { for overlay in overlays.values { overlay.scene.clearAll() } }
 
     /// A small how-to-play note: the app has no window or Dock icon, so this is where people learn the tricks
     @objc func showGuide() {
@@ -1480,7 +1822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🪟  Make snow fly: drag a window
         ✨  Hang fairy lights: ❄︎ menu → Fairy Lights
 
-        Find everything under the ❄︎ in your menu bar. To get snow on the Dock too, allow this app in System Settings → Privacy & Security → Accessibility.
+        Find everything under the ❄︎ in your menu bar. Dock snow is disabled in this local privacy-preserving build.
         """
         alert.addButton(withTitle: "Let it snow!")
         NSApp.activate(ignoringOtherApps: true)
@@ -1488,13 +1830,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func toggleLights() {
-        scene.setLights(!scene.lightsOn)
-        lightsItem.state = scene.lightsOn ? .on : .off
+        lightsEnabled.toggle()
+        UserDefaults.standard.set(lightsEnabled, forKey: "fairyLights")
+        for overlay in overlays.values { overlay.scene.setLights(lightsEnabled) }
+        lightsItem.state = lightsEnabled ? .on : .off
     }
 
     @objc func screensChanged() {
-        guard let screen = NSScreen.screens.first else { return }
-        if window.frame != screen.frame { window.setFrame(screen.frame, display: true) }
+        let screens = NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, NSScreen)? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            return (number.uint32Value, screen)
+        }
+        let ids = Set(screens.map { $0.0 })
+        for id in Array(overlays.keys) where !ids.contains(id) {
+            if let overlay = overlays.removeValue(forKey: id) {
+                overlay.view.isPaused = true
+                overlay.view.presentScene(nil)
+                overlay.window.close()
+            }
+        }
+        for (id, screen) in screens {
+            if let overlay = overlays[id], overlay.scene.screenFrame == screen.frame {
+                continue
+            }
+            if let old = overlays.removeValue(forKey: id) {
+                old.view.isPaused = true
+                old.view.presentScene(nil)
+                old.window.close()
+            }
+            overlays[id] = makeOverlay(for: screen)
+        }
     }
 }
 
