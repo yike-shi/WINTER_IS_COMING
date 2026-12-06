@@ -1311,6 +1311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var scene: SnowScene!
     var statusItem: NSStatusItem!
     var pauseItem: NSMenuItem!
+    var userPaused = false   // set by the menu only; SKView.isPaused also flips scene.isPaused
     var lightsItem: NSMenuItem!
     var amountItems: [NSMenuItem] = []
 
@@ -1365,7 +1366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func resumeRendering() {
         // Stay paused if the user paused snow from the menu
-        guard !scene.isPaused else { return }
+        guard !userPaused else { return }
         (window.contentView as? SKView)?.isPaused = false
     }
 
@@ -1410,8 +1411,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func togglePause() {
-        scene.isPaused.toggle()
-        if scene.isPaused {
+        userPaused.toggle()
+        (window.contentView as? SKView)?.isPaused = userPaused
+        if userPaused {
             window.orderOut(nil)
             pauseItem.title = "Resume Snow"
         } else {
